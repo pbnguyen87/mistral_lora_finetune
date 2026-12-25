@@ -1,0 +1,46 @@
+# Stage 2, open-ended variant of stage2.yaml: LoRA on the body + the new rows (PLAN.md §3). Start from the stage-1 export.
+# Open-ended stage 2 (24/12/2026): all news (data/mix_open.yaml), constant LR, runs until you stop it.
+#   start / resume after a shutdown (same command):  python train/train.py --config train/configs/stage2_open.yaml
+#   watch:     runs/stage2_open/bpb_log.jsonl   (vi = news held-out; en..it = forgetting guard; lr)
+#   stop:      touch runs/stage2_open/STOP      -> LR cooldown (10 % of steps done, min 500), then final/
+#              echo 2000 > runs/stage2_open/STOP -> cooldown of 2000 steps;  touch runs/stage2_open/STOP_NOW -> stop now
+#   outputs:   final/ (after cooldown), best/ (lowest vi BPB so far), step_*/ (last 5), hf_trainer/ (resume)
+stage: 2
+model_path: checkpoints/mistral-7b-vi-stage1      # export/export_hf.py of runs/stage1/final
+first_new_id: 32000
+
+lora:
+  r: 64
+  alpha: 128
+  dropout: 0.05
+  target_modules: [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj]
+
+data:
+  mix: data/mix_open.yaml
+  eval_langs: [vi, en, fr, de, es, it]
+  eval_docs_per_lang: 200                          # ~160 k tokens per language (Paloma floor: 100 k per domain)
+
+training:
+  output_dir: runs/stage2_open
+  lr: 2.0e-5                                       # conservative, forgetting-first. Reference CPT recipes: Unsloth 5e-5 (LoRA) / 5e-6 (embeddings), Chinese-LLaMA-2 2e-4; raise to 5e-5 if Vietnamese BPB plateaus while replay languages hold
+  scheduler: open                                  # warmup, then constant LR until runs/stage2_open/STOP
+  warmup_steps: 300
+  cooldown_fraction: 0.1                           # cooldown length = 10 % of the steps done when STOP appears
+  cooldown_min_steps: 500
+  weight_decay: 0.0                                # decay would shrink the frozen Mistral rows (gradient is masked, decay is not)
+  max_steps: 10000000                              # effectively unbounded: you stop it (one pass over all news ≈ 14.5 B tokens ≈ 55 k steps)
+  micro_batch: 1
+  grad_accum: 16
+  grad_clip: 1.0
+  bf16: true
+  gradient_checkpointing: true
+  attn_implementation: flash_attention_2           # needs `pip install flash-attn` on the GPU box; null = HF default (sdpa), e.g. on CPU
+  eval_steps: 100                                  # ~2.5 h of training on one A100; eval of 200 docs x 6 langs takes a few minutes
+  save_steps: 1000                                 # light snapshots step_*/ (new rows + adapter, ~1 GB each)
+  keep_snapshots: 5
+  best_metric_lang: vi                             # best/ = lowest held-out BPB of this language
+  resume: true                                     # rerun the same command after a shutdown to continue
+  resume_save_steps: 100                           # full checkpoints in hf_trainer/ (~5 GB each, optimizer included)
+  resume_keep: 2
+  log_steps: 10
+  seed: 42

@@ -1,0 +1,80 @@
+# Data mix for Vietnamese continual pretraining (PLAN.md §1).
+# Open-ended variant of mix.yaml (24/12/2026): ALL deduplicated news + the other sources at the weights fixed
+# in mix.yaml (news 0.58 | CulturaX/CulturaY vi 0.05 each | Wikipedia vi 0.02 | en 0.20 | fr/de/es/it 0.025 each).
+# Used by train/configs/stage2_open.yaml, which trains until you stop it.
+# 25/12/2026: wiki_vi 0.05 -> 0.02 and news 0.55 -> 0.58 (all of Wikipedia is only ~0.3 B tokens), same in mix.yaml.
+# Caps are sized so the other sources last about as long as one pass over the news (~8 B tokens at 0.55 of
+# ~14.5 B total); past that, interleaving repeats the smaller sources. Separate raw/packed/heldout dirs, so
+# this never mixes with the capped run. The vi held-out set is the same 2,000 articles as in mix.yaml
+# (same files, same --seed, same heldout_docs: the held-out set is drawn before any sampling).
+# `weight` = sampling probability during training (normalised). `max_gb` caps the download per source.
+# HF sources are streamed; `local` sources are files/globs read by mlf_common.read_text_column.
+# CulturaX / CulturaY are gated behind a click-through: export HF_TOKEN=<your token> for those.
+
+raw_dir: data/raw_open
+packed_dir: data/packed_open
+heldout_dir: data/heldout_open
+seq_len: 4096
+
+# tokens held out per language before packing (approximate, counted in chars/4), taken from the first
+# filtered documents. Not used for vi: its held-out set is news_vi's `heldout_docs`, chosen at download time.
+heldout_tokens:
+  en: 20_000_000
+  fr: 20_000_000
+  de: 20_000_000
+  es: 20_000_000
+  it: 20_000_000
+
+sources:
+  # ---------------- Vietnamese 70 %: own news corpus + CulturaX / CulturaY / Wikipedia (12/2026)
+  # news_vi: ~10M articles from news_crawler, deduplicated by text_dedup (output/news/clean/<source>.parquet,
+  # column `text` = title + sapo + cleaned body). Formal news register, so web (CulturaX/Y) and reference
+  # prose (Wikipedia) keep the Vietnamese side varied.
+  - name: news_vi
+    lang: vi
+    local:
+      - ../text_dedup/output/news/clean/*.parquet
+    heldout_docs: 2000   # no max_gb: every other article is training data
+    weight: 0.58   # 0.55 + 0.03 moved from wiki_vi (25/12/2026); spoken_cs_vi dropped (~2 M tokens, would repeat ~25x)
+  - name: culturax_vi
+    lang: vi
+    hf: {path: uonlp/CulturaX, name: vi, split: train, text_field: text}
+    max_gb: 4.5    # 0.05 of ~14.5 B ≈ 0.73 B tokens
+    weight: 0.05
+  - name: culturay_vi
+    lang: vi
+    hf: {path: ontocord/CulturaY, name: vi, split: train, text_field: text}
+    max_gb: 4.5    # CulturaY vi may hold less; then it simply repeats
+    weight: 0.05
+  - name: wiki_vi
+    lang: vi
+    hf: {path: wikimedia/wikipedia, name: 20231101.vi, split: train, text_field: text}
+    max_gb: 3      # all of Vietnamese Wikipedia (~0.3 B tokens)
+    weight: 0.02   # 25/12/2026: was 0.05, which re-read the whole wiki ~2.5x per news pass; 0.02 ≈ one read
+
+  # ---------------- replay 30 %  (the languages Mistral AI claimed for this generation)
+  - name: fineweb_edu_en
+    lang: en
+    hf: {path: HuggingFaceFW/fineweb-edu, name: sample-10BT, split: train, text_field: text}
+    max_gb: 13     # 0.20 of ~14.5 B ≈ 2.9 B tokens
+    weight: 0.20
+  - name: culturax_fr
+    lang: fr
+    hf: {path: uonlp/CulturaX, name: fr, split: train, text_field: text}
+    max_gb: 1.6    # 0.025 of ~14.5 B ≈ 0.36 B tokens
+    weight: 0.025
+  - name: culturax_de
+    lang: de
+    hf: {path: uonlp/CulturaX, name: de, split: train, text_field: text}
+    max_gb: 1.6    # 0.025 of ~14.5 B ≈ 0.36 B tokens
+    weight: 0.025
+  - name: culturax_es
+    lang: es
+    hf: {path: uonlp/CulturaX, name: es, split: train, text_field: text}
+    max_gb: 1.6    # 0.025 of ~14.5 B ≈ 0.36 B tokens
+    weight: 0.025
+  - name: culturax_it
+    lang: it
+    hf: {path: uonlp/CulturaX, name: it, split: train, text_field: text}
+    max_gb: 1.6    # 0.025 of ~14.5 B ≈ 0.36 B tokens
+    weight: 0.025

@@ -1,7 +1,8 @@
 """Filter raw shards, split a per-language held-out set, tokenize and pack to fixed-length blocks.
 
 Input : data/raw/<lang>/<source>/*.jsonl.gz          (from download_corpora.py)
-Output: data/heldout/<lang>.jsonl                      (held-out text per language, written once)
+Output: data/heldout/<lang>.jsonl                      (held-out text per language: the download-time split of a
+                                                         source with `heldout_docs` if any, else the first docs)
         data/packed/<lang>/<source>/                   (datasets.save_to_disk, column input_ids[seq_len])
 
 Filters (per document): length bounds, alphabetic ratio, duplicate-line ratio, top-2-gram ratio, PII
@@ -84,11 +85,14 @@ class FastTextLID:
 
 
 def pack_and_save(texts, tok, seq_len: int, out_dir: Path, shard_blocks: int = 2000) -> int:
-    """Blocks are kept as int32 numpy arrays and flushed every `shard_blocks` (~8 M tokens) to bound RAM."""
+    """Blocks are kept as numpy arrays and flushed every `shard_blocks` (~8 M tokens) to bound RAM. Stored as uint16
+    when the vocabulary fits (the extended Mistral vocab is ~40 k), else int32: half the disk and RAM. `datasets`
+    hands integer columns to torch as int64 either way."""
     import numpy as np
     from datasets import Dataset, concatenate_datasets
 
     eos = tok.eos_token_id
+    id_dtype = np.uint16 if len(tok) <= np.iinfo(np.uint16).max + 1 else np.int32
     buf, blocks, parts = [], [], []
 
     def flush_blocks():
@@ -105,14 +109,14 @@ def pack_and_save(texts, tok, seq_len: int, out_dir: Path, shard_blocks: int = 2
                 buf.extend(ids + [eos])
             batch = []
             while len(buf) >= seq_len:
-                blocks.append(np.asarray(buf[:seq_len], dtype=np.int32)); buf = buf[seq_len:]
+                blocks.append(np.asarray(buf[:seq_len], dtype=id_dtype)); buf = buf[seq_len:]
             if len(blocks) >= shard_blocks:
                 flush_blocks()
     if batch:
         for ids in tok(batch, add_special_tokens=False)["input_ids"]:
             buf.extend(ids + [eos])
         while len(buf) >= seq_len:
-            blocks.append(np.asarray(buf[:seq_len], dtype=np.int32)); buf = buf[seq_len:]
+            blocks.append(np.asarray(buf[:seq_len], dtype=id_dtype)); buf = buf[seq_len:]
     flush_blocks()
     if not parts:
         return 0
@@ -144,6 +148,25 @@ def main() -> None:
     tok = AutoTokenizer.from_pretrained(a.tokenizer, token=False)
     lid = FastTextLID(a.fasttext_model) if a.fasttext_model else None
     held_budget = {k: int(v) * 4 for k, v in mix.get("heldout_tokens", {}).items()}  # chars ≈ 4 × tokens
+
+    # Fixed held-out: a source pulled with `heldout_docs` has data/raw/<lang>/<source>/heldout.jsonl.gz, chosen at
+    # download time and disjoint from its training shards. Such a language takes its held-out set only from
+    # those files (filtered and PII-masked like training text, rewritten on every run, so re-runs cannot leak)
+    # and no training document of that language is diverted.
+    fixed: dict[str, list[dict]] = {}
+    for src in mix["sources"]:
+        hp = raw / src["lang"] / src["name"] / "heldout.jsonl.gz"
+        if hp.exists():
+            rows = fixed.setdefault(src["lang"], [])
+            for r in iter_jsonl(hp):
+                if doc_ok(r["text"], src["lang"], a.min_chars, a.max_chars):
+                    rows.append({"text": mask_pii(r["text"]), "lang": src["lang"], "source": src["name"]})
+    for lang, rows in fixed.items():
+        with open(held / f"{lang}.jsonl", "w", encoding="utf-8") as f:
+            for r in rows:
+                f.write(json.dumps(r, ensure_ascii=False) + "\n")
+        held_budget.pop(lang, None)
+        print(f"[heldout] {lang}: {len(rows):,} fixed held-out docs from download-time split -> {held / f'{lang}.jsonl'}")
     held_have = {lang: (sum(len(r["text"]) for r in iter_jsonl(held / f"{lang}.jsonl")) if (held / f"{lang}.jsonl").exists() else 0) for lang in held_budget}
 
     for src in mix["sources"]:

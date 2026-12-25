@@ -8,9 +8,9 @@ packed_dir: data/packed
 heldout_dir: data/heldout
 seq_len: 4096
 
-# tokens held out per language before packing (approximate, counted in chars/4)
+# tokens held out per language before packing (approximate, counted in chars/4), taken from the first
+# filtered documents. Not used for vi: its held-out set is news_vi's `heldout_docs`, chosen at download time.
 heldout_tokens:
-  vi: 50_000_000
   en: 20_000_000
   fr: 20_000_000
   de: 20_000_000
@@ -18,54 +18,56 @@ heldout_tokens:
   it: 20_000_000
 
 sources:
-  # ---------------- Vietnamese 70 %
+  # ---------------- Vietnamese 70 %: own news corpus + CulturaX / CulturaY / Wikipedia (12/2026)
+  # news_vi: ~10M articles from news_crawler, deduplicated by text_dedup (output/news/clean/<source>.parquet,
+  # column `text` = title + sapo + cleaned body). Formal news register, so web (CulturaX/Y) and reference
+  # prose (Wikipedia) keep the Vietnamese side varied.
+  - name: news_vi
+    lang: vi
+    local:
+      - ../text_dedup/output/news/clean/*.parquet
+    max_gb: 10     # random sample of ~2 M of the 9.1 M articles (~1.7 B tokens, ~2x what 0.55 of 1.5 B needs)
+    heldout_docs: 2000   # random articles set aside before sampling, never trained on = the vi held-out set
+    weight: 0.58   # 0.55 + 0.03 moved from wiki_vi (25/12/2026, as in mix_open.yaml); spoken_cs_vi dropped (~2 M tokens, would repeat ~25x)
   - name: culturax_vi
     lang: vi
     hf: {path: uonlp/CulturaX, name: vi, split: train, text_field: text}
-    max_gb: 60
-    weight: 0.50
+    max_gb: 1      # 0.05 of 1.5 B ≈ 75 M tokens ≈ 0.45 GB; was 60
+    weight: 0.05
   - name: culturay_vi
     lang: vi
     hf: {path: ontocord/CulturaY, name: vi, split: train, text_field: text}
-    max_gb: 15
-    weight: 0.10
+    max_gb: 1      # was 15
+    weight: 0.05
   - name: wiki_vi
     lang: vi
     hf: {path: wikimedia/wikipedia, name: 20231101.vi, split: train, text_field: text}
-    max_gb: 3
-    weight: 0.05
-  - name: spoken_cs_vi            # own transcripts + code-switched text, upsampled (weight >> size)
-    lang: vi
-    local:
-      - ../code-switched_datasets/text/vimedcss_metadata/ViMedCSS-Metadata/*.csv
-      - ../code-switched_datasets/text/uit_visfd/ViSFD.csv
-      - ../code-switched_datasets/text/vispamreviews_data/dataset/*.csv
-      # - ../speech_dataset/audio-pipeline/work_*/s7_loudnorm/manifest.jsonl   # text field: text
-    weight: 0.05
+    max_gb: 1      # was 3
+    weight: 0.02   # 25/12/2026: was 0.05; kept equal to mix_open.yaml
 
   # ---------------- replay 30 %  (the languages Mistral AI claimed for this generation)
   - name: fineweb_edu_en
     lang: en
     hf: {path: HuggingFaceFW/fineweb-edu, name: sample-10BT, split: train, text_field: text}
-    max_gb: 20
+    max_gb: 3      # 0.20 of 1.5 B ≈ 300 M tokens ≈ 1.3 GB; was 20
     weight: 0.20
   - name: culturax_fr
     lang: fr
     hf: {path: uonlp/CulturaX, name: fr, split: train, text_field: text}
-    max_gb: 3
+    max_gb: 0.5    # ≈ 37 M tokens needed; was 3
     weight: 0.025
   - name: culturax_de
     lang: de
     hf: {path: uonlp/CulturaX, name: de, split: train, text_field: text}
-    max_gb: 3
+    max_gb: 0.5    # ≈ 37 M tokens needed; was 3
     weight: 0.025
   - name: culturax_es
     lang: es
     hf: {path: uonlp/CulturaX, name: es, split: train, text_field: text}
-    max_gb: 3
+    max_gb: 0.5    # ≈ 37 M tokens needed; was 3
     weight: 0.025
   - name: culturax_it
     lang: it
     hf: {path: uonlp/CulturaX, name: it, split: train, text_field: text}
-    max_gb: 3
+    max_gb: 0.5    # ≈ 37 M tokens needed; was 3
     weight: 0.025

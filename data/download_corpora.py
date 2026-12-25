@@ -1,12 +1,14 @@
 """Stream the sources in data/mix.yaml into local jsonl.gz shards: data/raw/<lang>/<source>/shard-NNNNN.jsonl.gz
 
 Each row: {"text": ..., "lang": ..., "source": ...}. HF sources are streamed and stopped at `max_gb`
-(uncompressed UTF-8 bytes of text); local sources are copied through unchanged. Resumable: finished
+(uncompressed UTF-8 bytes of text). Local sources are copied whole, or, when they set `max_gb`, as a
+uniform random sample of documents up to that size, shuffled (--seed). Resumable: finished
 sources are skipped when a `_DONE` marker exists.
 
     python data/download_corpora.py --mix data/mix.yaml                     # everything
     python data/download_corpora.py --mix data/mix.yaml --only culturax_vi wiki_vi
     python data/download_corpora.py --mix data/mix.yaml --max-gb-override 0.05   # tiny test pull
+    python data/download_corpora.py --mix data/mix.yaml --only news_vi           # sample the news where it lives
 """
 
 from __future__ import annotations
@@ -69,24 +71,109 @@ def pull_hf(src: dict, out_dir: Path, max_bytes: int) -> dict:
     return {"docs": st["docs"], "gb": st["total"] / 1e9}
 
 
-def pull_local(src: dict, out_dir: Path) -> dict:
-    add, flush, st = _shard_writer(out_dir, src["lang"], src["name"])
+def _local_files(src: dict) -> list[str]:
+    files: list[str] = []
     for pat in src["local"]:
-        files = sorted(glob.glob(str((ROOT / pat).resolve()))) if not os.path.isabs(pat) else sorted(glob.glob(pat))
-        if not files:
+        found = sorted(glob.glob(str((ROOT / pat).resolve()))) if not os.path.isabs(pat) else sorted(glob.glob(pat))
+        if not found:
             print(f"  [{src['name']}] WARNING no files match {pat}")
+        files += found
+    return files
+
+
+def pull_local(src: dict, out_dir: Path, max_bytes: int | None = None, seed: int = 0, heldout_docs: int = 0) -> dict:
+    """Copy a local source. With `max_gb` (max_bytes) only a uniform random sample of documents up to that
+    many bytes is kept, written in random order, so neither the sample nor the shards are tied to the file
+    order (e.g. one parquet per news site, sorted by name). With `heldout_docs` N, N random documents are
+    set aside first, from the same permutation, into heldout.jsonl.gz: they can never be in the training
+    shards, and filter_and_pack.py uses them as the language's held-out set. Without either, everything is
+    copied in file order, as before."""
+    files = _local_files(src)
+    if max_bytes is None and not heldout_docs:
+        add, flush, st = _shard_writer(out_dir, src["lang"], src["name"])
         for f in files:
             for t in read_text_column(f):
                 add(t)
-    flush()
-    return {"docs": st["docs"], "gb": st["total"] / 1e9}
+        flush()
+        return {"docs": st["docs"], "gb": st["total"] / 1e9}
+
+    import json
+    import random
+    import shutil
+
+    import numpy as np
+
+    t0 = time.time()
+    # pass 1: byte length of every document, in read_text_column order (same order is replayed in pass 2)
+    sizes: list[np.ndarray] = []
+    for k, f in enumerate(files):
+        sizes.append(np.fromiter((len(t.encode("utf-8")) for t in read_text_column(f)), dtype=np.int64))
+        print(f"  [{src['name']}] scan {k + 1}/{len(files)} {Path(f).name}: {len(sizes[-1]):,} docs  {time.time() - t0:5.0f}s", flush=True)
+    n_docs = int(sum(len(x) for x in sizes)); total = int(sum(int(x.sum()) for x in sizes))
+    rng = np.random.default_rng(seed)
+    file_of = np.concatenate([np.full(len(x), k, dtype=np.int32) for k, x in enumerate(sizes)])
+    row_of = np.concatenate([np.arange(len(x), dtype=np.int64) for x in sizes])
+    order = rng.permutation(n_docs)
+    n_held = min(int(heldout_docs), n_docs // 10)  # never more than a tenth of the source
+    held, rest = order[:n_held], order[n_held:]
+    rest_total = int(np.concatenate(sizes)[rest].sum())
+    if max_bytes is None or max_bytes >= rest_total:
+        take, max_bytes = rest, rest_total
+    else:
+        cum = np.cumsum(np.concatenate(sizes)[rest])
+        take = rest[: int(np.searchsorted(cum, max_bytes, side="left")) + 1]
+    print(f"  [{src['name']}] held out {n_held:,} docs; sampling {len(take):,} of {n_docs:,} docs "
+          f"({max_bytes / 1e9:.2f} of {total / 1e9:.2f} GB, seed {seed})", flush=True)
+
+    # pass 2: route each chosen document to a random bucket, then shuffle each bucket into one shard
+    n_buckets = max(1, -(-max_bytes // SHARD_BYTES))
+    tmp = out_dir / "_buckets"
+    shutil.rmtree(tmp, ignore_errors=True); tmp.mkdir(parents=True)
+    bucket_of = rng.integers(0, n_buckets, size=len(take))
+    chosen: dict[int, dict[int, int]] = {}
+    for i, b in zip(take, bucket_of):
+        chosen.setdefault(int(file_of[i]), {})[int(row_of[i])] = int(b)
+    for i in held:
+        chosen.setdefault(int(file_of[i]), {})[int(row_of[i])] = -1
+    held_rows: list[dict] = []
+    handles = [open(tmp / f"b{j:05d}.jsonl", "w", encoding="utf-8") for j in range(n_buckets)]
+    for k, f in enumerate(files):
+        want = chosen.get(k)
+        if not want:
+            continue
+        for r, t in enumerate(read_text_column(f)):
+            j = want.get(r)
+            if j == -1:
+                held_rows.append({"text": t, "lang": src["lang"], "source": src["name"]})
+            elif j is not None:
+                handles[j].write(json.dumps(t, ensure_ascii=False) + "\n")
+    for h in handles:
+        h.close()
+    add, flush, st = _shard_writer(out_dir, src["lang"], src["name"])
+    shuf = random.Random(seed)
+    for j in range(n_buckets):
+        bp = tmp / f"b{j:05d}.jsonl"
+        with open(bp, encoding="utf-8") as fh:
+            docs = [json.loads(line) for line in fh]
+        shuf.shuffle(docs)
+        for t in docs:
+            add(t)
+        flush()
+        bp.unlink()
+    shutil.rmtree(tmp, ignore_errors=True)
+    if held_rows:
+        random.Random(seed).shuffle(held_rows)
+        write_jsonl(out_dir / "heldout.jsonl.gz", held_rows)
+    return {"docs": st["docs"], "gb": st["total"] / 1e9, "of_docs": n_docs, "of_gb": total / 1e9, "seed": seed,
+            "heldout_docs": len(held_rows)}
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--mix", default=str(ROOT / "data" / "mix.yaml"))
     ap.add_argument("--only", nargs="*", help="source names to pull")
-    ap.add_argument("--max-gb-override", type=float, default=None, help="cap every HF source at this many GB (testing)")
+    ap.add_argument("--max-gb-override", type=float, default=None, help="cap every source at this many GB (testing)")
+    ap.add_argument("--seed", type=int, default=0, help="seed of the document sample for local sources with max_gb")
     a = ap.parse_args()
     mix = load_yaml(a.mix)
     raw = (ROOT / mix.get("raw_dir", "data/raw")).resolve()
@@ -97,7 +184,7 @@ def main() -> None:
         if (out_dir / "_DONE").exists():
             print(f"[skip] {src['name']} already done")
             continue
-        stale = list(out_dir.glob("shard-*.jsonl.gz"))
+        stale = list(out_dir.glob("shard-*.jsonl.gz")) + list(out_dir.glob("heldout.jsonl.gz"))
         if stale:  # interrupted earlier: streaming restarts at the beginning, so drop partial shards
             for f in stale:
                 f.unlink()
@@ -108,7 +195,8 @@ def main() -> None:
                 gb = a.max_gb_override if a.max_gb_override is not None else float(src.get("max_gb", 1))
                 r = pull_hf(src, out_dir, int(gb * 1e9))
             else:
-                r = pull_local(src, out_dir)
+                gb = a.max_gb_override if a.max_gb_override is not None else src.get("max_gb")
+                r = pull_local(src, out_dir, None if gb is None else int(float(gb) * 1e9), a.seed, int(src.get("heldout_docs", 0)))
         except Exception as e:  # noqa: BLE001
             print(f"[FAIL] {src['name']}: {type(e).__name__}: {str(e)[:200]}")
             continue

@@ -29,28 +29,44 @@ from mlf_common import MISTRAL_VOCAB, has_vietnamese_letter, read_text_column  #
 
 
 def collect_sentences(patterns: list[str], max_sentences: int, seed: int) -> Path:
-    files: list[str] = []
-    for pat in patterns:
-        files += sorted(glob.glob(pat))
-    if not files:
+    """Equal share of --max-sentences per --corpus pattern (one source / register each), drawn uniformly at
+    random from every sentence of that pattern's files (reservoir sampling, reproducible with --seed), so one
+    large source cannot fill the whole sample and the later patterns are never read. Every file of every
+    pattern is read once in full: keep the globs to the slice worth sampling."""
+    import random
+
+    groups = [(pat, sorted(glob.glob(pat))) for pat in patterns]
+    for pat, files in groups:
+        if not files:
+            print(f"[extend] WARNING no corpus files match {pat}")
+    groups = [(pat, files) for pat, files in groups if files]
+    if not groups:
         sys.exit(f"[extend] no corpus files match {patterns}")
+    per_pattern = max_sentences // len(groups)
+    rng = random.Random(seed)
     tmp = Path(tempfile.mkdtemp(prefix="spm_")) / "sentences.txt"
-    n = 0
+    n_total = n_files = 0
     with open(tmp, "w", encoding="utf-8") as out:
-        for f in files:
-            for text in read_text_column(f):
-                for sent in text.replace("\r", "").split("\n"):
-                    sent = sent.strip()
-                    if len(sent) < 10 or not has_vietnamese_letter(sent):
-                        continue
-                    out.write(sent[:2000] + "\n"); n += 1
-                    if n >= max_sentences:
-                        break
-                if n >= max_sentences:
-                    break
-            if n >= max_sentences:
-                break
-    print(f"[extend] {n:,} Vietnamese sentences from {len(files)} files -> {tmp}")
+        for pat, files in groups:
+            reservoir: list[str] = []
+            seen = 0
+            for f in files:
+                for text in read_text_column(f):
+                    for sent in text.replace("\r", "").split("\n"):
+                        sent = sent.strip()
+                        if len(sent) < 10 or not has_vietnamese_letter(sent):
+                            continue
+                        seen += 1
+                        if len(reservoir) < per_pattern:
+                            reservoir.append(sent[:2000])
+                        else:
+                            j = rng.randrange(seen)
+                            if j < per_pattern:
+                                reservoir[j] = sent[:2000]
+            out.writelines(x + "\n" for x in reservoir)
+            n_total += len(reservoir); n_files += len(files)
+            print(f"[extend]   {len(reservoir):>9,} of {seen:>11,} sentences  {len(files):>4} files  {pat}")
+    print(f"[extend] {n_total:,} Vietnamese sentences from {n_files} files -> {tmp}")
     return tmp
 
 

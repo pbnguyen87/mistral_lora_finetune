@@ -46,7 +46,7 @@ export HF_TOKEN=...          # only needed for the gated CulturaX / CulturaY dow
 
 | # | Step | One-line purpose | Output |
 |---|---|---|---|
-| 1 | `data/download_corpora.py` | Pull only the language slices in `mix.yaml`, up to each cap | `data/raw/<lang>/<source>/` |
+| 1 | `data/download_corpora.py` | Pull only the language slices in `mix.yaml`, up to each cap (local sources: random sample) | `data/raw/<lang>/<source>/` |
 | 2 | `tokenizer/extend_tokenizer.py`, `test_tokenizer.py` | Give Mistral a Vietnamese vocabulary without touching ids 0..31999 | `tokenizer/out/mistral_vi/` |
 | 3 | `data/filter_and_pack.py` | Clean, hold out, tokenize, pack into 4,096-token blocks | `data/heldout/`, `data/packed/` |
 | 4 | `train/init_new_rows.py` | Resize Mistral-7B and initialise the new rows | `checkpoints/mistral-7b-vi-init/` |
@@ -67,8 +67,9 @@ that European text and English spans inside Vietnamese tokenize exactly as befor
 the replay data and the code-switching cases meaningful.
 
 **3. Filter and pack.** Drops short, non-text, repetitive or misfiled documents (optional MinHash dedup
-for the small local sources), masks emails and phone numbers, diverts the first documents of each
-language into a held-out set that training never sees, then tokenizes with the new vocabulary, joins
+for the small local sources), masks emails and phone numbers, builds a held-out set per language
+that training never sees (Vietnamese: the 2,000 random news articles set aside at download time by
+`heldout_docs`; other languages: their first filtered documents), then tokenizes with the new vocabulary, joins
 documents with EOS and cuts 4,096-token blocks, one dataset per source so they can be mixed by weight.
 
 **4. Initialise.** Resizes the model to the new vocabulary and starts each new embedding and lm_head
@@ -96,23 +97,27 @@ rows from this checkpoint, exactly as it would from Vistral.
 MIS=../Confucius4-TTS/checkpoints                          # Mistral v0.1 tokenizer lives here
 
 # 1. data
-python data/download_corpora.py --mix data/mix.yaml
+#    news_vi is sampled where the dedup output lives (the Mac): max_gb 10 -> a random ~2 M of the 9.1 M
+#    articles, shuffled, ~4 GB of jsonl.gz. Only that sample goes to the GPU box; _DONE makes the GPU box skip it.
+python data/download_corpora.py --mix data/mix.yaml --only news_vi                 # on the Mac
+rsync -av --partial data/raw/vi/news_vi/ a100:<repo on a100>/data/raw/vi/news_vi/   # Mac -> GPU box
+python data/download_corpora.py --mix data/mix.yaml                                 # on the GPU box: HF sources (~7 GB)
 
 # 2. tokenizer (+8k Vietnamese pieces) and acceptance tests
 #    Vietnamese sources only (the extension never adds pieces without Vietnamese letters). A sample of each
-#    register is enough: formal web (CulturaX, CulturaY), reference prose (Wikipedia), colloquial /
-#    code-switched (spoken_cs_vi = transcripts, ViMedCSS, ViSFD, ViSpamReviews). --max-sentences caps the total.
+#    register is enough: formal web (CulturaX, CulturaY), reference prose (Wikipedia), news (own crawl, the
+#    shuffled step-1 sample). --max-sentences caps the total and is split equally across the --corpus patterns; each
+#    pattern's share is drawn at random from all of its sentences (--seed, default 0).
 python tokenizer/extend_tokenizer.py --mistral-tokenizer $MIS \
-    --corpus "data/raw/vi/culturax_vi/shard-0000*.jsonl.gz" \
+    --corpus "data/raw/vi/news_vi/*.jsonl.gz" \
+             "data/raw/vi/culturax_vi/shard-0000*.jsonl.gz" \
              "data/raw/vi/culturay_vi/shard-0000[0-3]*.jsonl.gz" \
              "data/raw/vi/wiki_vi/shard-0000*.jsonl.gz" \
-             "data/raw/vi/spoken_cs_vi/*.jsonl.gz" \
     --num-new 8000 --max-sentences 2000000 --out tokenizer/out/mistral_vi
 python tokenizer/test_tokenizer.py --mistral-tokenizer $MIS --new tokenizer/out/mistral_vi
 
 # 3. filter, hold out, pack (uses the new tokenizer)
 python data/filter_and_pack.py --mix data/mix.yaml --tokenizer tokenizer/out/mistral_vi
-python data/filter_and_pack.py --mix data/mix.yaml --tokenizer tokenizer/out/mistral_vi --only spoken_cs_vi --dedup
 
 # 4. base model + new rows
 python train/init_new_rows.py --base mistralai/Mistral-7B-v0.1 --base-tokenizer $MIS \
@@ -138,6 +143,40 @@ python eval/interpolate.py --base mistralai/Mistral-7B-v0.1 --tuned checkpoints/
 # 8. hand the table to Confucius4-TTS
 cd ../Confucius4-TTS && python vistral_finetune/build_hybrid_embedding.py --vistral-repo ../mistral_lora_finetune/checkpoints/mistral-7b-vi-final
 ```
+
+## Open-ended run: all news, stop when you decide (`data/mix_open.yaml`, `train/configs/stage2_open.yaml`)
+
+Same weights as `mix.yaml` (news 0.58, CulturaX/CulturaY vi 0.05 each, Wikipedia vi 0.02, en 0.20, fr/de/es/it 0.025
+each) but every deduplicated news article except the 2,000 held-out ones (the same 2,000 as the capped run),
+and caps on the other sources sized to last one pass over the news (~14.5 B tokens, ~55 k steps). Own
+directories `data/raw_open`, `data/packed_open`, `data/heldout_open`, `runs/stage2_open`.
+
+```bash
+# 1. data: news on the Mac (all of it, shuffled, ~11 GB gz), the rest on the GPU box
+python data/download_corpora.py --mix data/mix_open.yaml --only news_vi
+rsync -av --partial data/raw_open/vi/news_vi/ a100:<repo on a100>/data/raw_open/vi/news_vi/
+python data/download_corpora.py --mix data/mix_open.yaml
+# 2. tokenizer: as above with --corpus "data/raw_open/vi/news_vi/*.jsonl.gz" "data/raw_open/vi/culturax_vi/shard-0000*.jsonl.gz" ...
+# 3. pack (uint16 ids), then the raw shards may be deleted to free disk
+python data/filter_and_pack.py --mix data/mix_open.yaml --tokenizer tokenizer/out/mistral_vi
+# 4-5. init + stage 1 as above, on this data
+python train/train.py --config train/configs/stage1.yaml --override data.mix=data/mix_open.yaml
+# 6. stage 2 without an end; rerun the same command after a shutdown to resume
+python train/train.py --config train/configs/stage2_open.yaml
+```
+
+- **Watch** `runs/stage2_open/bpb_log.jsonl` (every 100 steps: vi = news held-out BPB, en..it = forgetting
+  guard, current lr). `runs/stage2_open/best/` always holds the snapshot with the lowest vi BPB.
+- **Stop**: `touch runs/stage2_open/STOP` starts a linear LR cooldown to 0 over 10 % of the steps done
+  (at least 500; `echo N > .../STOP` for N steps), then writes `final/`. A constant-LR model is not finished
+  until it has cooled down, so prefer `final/` (or a cooldown) over a mid-run snapshot.
+  `touch runs/stage2_open/STOP_NOW` stops at the next step without cooldown.
+- **Resume**: full checkpoints (adapter, optimizer, scheduler, cooldown state, data position, new rows)
+  every 100 steps in `hf_trainer/`, last 2 kept (~5 GB each).
+- **Export** as for stage 2: `export_hf.py --model checkpoints/mistral-7b-vi-stage1 --new-rows runs/stage2_open/final/new_rows.safetensors --adapter runs/stage2_open/final --out checkpoints/mistral-7b-vi-open`.
+- **Disk** (estimate): raw ~22 GB gz, packed ~29 GB, base model cache ~15 GB, init + stage-1 exports ~30 GB,
+  run checkpoints ~16 GB. That is more than the a100's ~99 GB free: delete `data/raw_open` after packing and
+  `checkpoints/mistral-7b-vi-init` after the stage-1 export.
 
 ## Cross-check against reference implementations
 

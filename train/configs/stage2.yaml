@@ -26,7 +26,7 @@ training:
   grad_clip: 1.0
   bf16: true
   gradient_checkpointing: true
-  attn_implementation: null                        # "flash_attention_2" on the GPU box
+  attn_implementation: flash_attention_2           # needs `pip install flash-attn` on the GPU box; null = HF default (sdpa), e.g. on CPU
   eval_steps: 500
   save_steps: 1000
   log_steps: 10

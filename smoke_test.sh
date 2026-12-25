@@ -36,13 +36,13 @@ $PY data/filter_and_pack.py --mix $S/mix.yaml --tokenizer $S/tok --min-chars 40 
 echo "== stage 1 (new rows only)"
 $PY train/train.py --config train/configs/stage1.yaml --override stage=1 model_path=$S/init data.mix=$S/mix.yaml \
   "data.eval_langs=[\"vi\",\"en\"]" data.eval_docs_per_lang=5 training.output_dir=$S/runs/stage1 training.max_steps=6 \
-  training.grad_accum=2 training.eval_steps=3 training.save_steps=6 training.bf16=false training.gradient_checkpointing=false training.num_workers=0
+  training.grad_accum=2 training.eval_steps=3 training.save_steps=6 training.bf16=false training.gradient_checkpointing=false training.attn_implementation=null training.num_workers=0
 $PY export/export_hf.py --model $S/init --new-rows $S/runs/stage1/final/new_rows.safetensors --out $S/stage1
 
 echo "== stage 2 (LoRA + new rows)"
 $PY train/train.py --config train/configs/stage2.yaml --override stage=2 model_path=$S/stage1 data.mix=$S/mix.yaml \
   "data.eval_langs=[\"vi\",\"en\"]" data.eval_docs_per_lang=5 training.output_dir=$S/runs/stage2 training.max_steps=6 \
-  training.grad_accum=2 training.eval_steps=3 training.save_steps=6 training.bf16=false training.gradient_checkpointing=false training.num_workers=0 \
+  training.grad_accum=2 training.eval_steps=3 training.save_steps=6 training.bf16=false training.gradient_checkpointing=false training.attn_implementation=null training.num_workers=0 \
   lora.r=4 lora.alpha=8
 $PY export/export_hf.py --model $S/stage1 --new-rows $S/runs/stage2/final/new_rows.safetensors --adapter $S/runs/stage2/final --out $S/final
 
