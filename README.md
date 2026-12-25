@@ -148,7 +148,7 @@ cd ../Confucius4-TTS && python vistral_finetune/build_hybrid_embedding.py --vist
 
 Same weights as `mix.yaml` (news 0.58, CulturaX/CulturaY vi 0.05 each, Wikipedia vi 0.02, en 0.20, fr/de/es/it 0.025
 each) but every deduplicated news article except the 2,000 held-out ones (the same 2,000 as the capped run),
-and caps on the other sources sized to last one pass over the news (~14.5 B tokens, ~55 k steps). Own
+and caps on the other sources sized to last one pass over the news (~13.8 B tokens, ~53 k steps). Own
 directories `data/raw_open`, `data/packed_open`, `data/heldout_open`, `runs/stage2_open`.
 
 ```bash

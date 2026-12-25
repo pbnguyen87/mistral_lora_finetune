@@ -3,8 +3,8 @@
 # in mix.yaml (news 0.58 | CulturaX/CulturaY vi 0.05 each | Wikipedia vi 0.02 | en 0.20 | fr/de/es/it 0.025 each).
 # Used by train/configs/stage2_open.yaml, which trains until you stop it.
 # 25/12/2026: wiki_vi 0.05 -> 0.02 and news 0.55 -> 0.58 (all of Wikipedia is only ~0.3 B tokens), same in mix.yaml.
-# Caps are sized so the other sources last about as long as one pass over the news (~8 B tokens at 0.55 of
-# ~14.5 B total); past that, interleaving repeats the smaller sources. Separate raw/packed/heldout dirs, so
+# Caps are sized so the other sources last about as long as one pass over the news (~8 B tokens at 0.58 of
+# ~13.8 B total); past that, interleaving repeats the smaller sources. Separate raw/packed/heldout dirs, so
 # this never mixes with the capped run. The vi held-out set is the same 2,000 articles as in mix.yaml
 # (same files, same --seed, same heldout_docs: the held-out set is drawn before any sampling).
 # `weight` = sampling probability during training (normalised). `max_gb` caps the download per source.
@@ -39,7 +39,7 @@ sources:
   - name: culturax_vi
     lang: vi
     hf: {path: uonlp/CulturaX, name: vi, split: train, text_field: text}
-    max_gb: 4.5    # 0.05 of ~14.5 B ≈ 0.73 B tokens
+    max_gb: 4.5    # 0.05 of ~13.8 B ≈ 0.69 B tokens
     weight: 0.05
   - name: culturay_vi
     lang: vi
@@ -56,25 +56,25 @@ sources:
   - name: fineweb_edu_en
     lang: en
     hf: {path: HuggingFaceFW/fineweb-edu, name: sample-10BT, split: train, text_field: text}
-    max_gb: 13     # 0.20 of ~14.5 B ≈ 2.9 B tokens
+    max_gb: 13     # 0.20 of ~13.8 B ≈ 2.76 B tokens
     weight: 0.20
   - name: culturax_fr
     lang: fr
     hf: {path: uonlp/CulturaX, name: fr, split: train, text_field: text}
-    max_gb: 1.6    # 0.025 of ~14.5 B ≈ 0.36 B tokens
+    max_gb: 1.6    # 0.025 of ~13.8 B ≈ 0.35 B tokens
     weight: 0.025
   - name: culturax_de
     lang: de
     hf: {path: uonlp/CulturaX, name: de, split: train, text_field: text}
-    max_gb: 1.6    # 0.025 of ~14.5 B ≈ 0.36 B tokens
+    max_gb: 1.6    # 0.025 of ~13.8 B ≈ 0.35 B tokens
     weight: 0.025
   - name: culturax_es
     lang: es
     hf: {path: uonlp/CulturaX, name: es, split: train, text_field: text}
-    max_gb: 1.6    # 0.025 of ~14.5 B ≈ 0.36 B tokens
+    max_gb: 1.6    # 0.025 of ~13.8 B ≈ 0.35 B tokens
     weight: 0.025
   - name: culturax_it
     lang: it
     hf: {path: uonlp/CulturaX, name: it, split: train, text_field: text}
-    max_gb: 1.6    # 0.025 of ~14.5 B ≈ 0.36 B tokens
+    max_gb: 1.6    # 0.025 of ~13.8 B ≈ 0.35 B tokens
     weight: 0.025
