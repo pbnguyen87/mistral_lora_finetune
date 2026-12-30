@@ -11,7 +11,7 @@ change their segmentation in English text; keep it off unless that is what you w
 
     python tokenizer/extend_tokenizer.py \\
         --mistral-tokenizer ../Confucius4-TTS/checkpoints \\
-        --corpus data/raw/vi/culturax_vi/shard-0000*.jsonl.gz ../code-switched_datasets/text/uit_visfd/ViSFD.csv \\
+        --corpus data/tok_sample/culturax_vi.jsonl.gz ../code-switched_datasets/text/uit_visfd/ViSFD.csv \\
         --num-new 8000 --out tokenizer/out/mistral_vi
 """
 

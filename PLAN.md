@@ -18,8 +18,13 @@ if its benchmark shows the text front end is the bottleneck is this project wort
 | English replay (FineWeb-Edu sample) + CulturaX fr/de/es/it | 30 % of the mix | anti-forgetting for the languages Mistral was built for |
 
 Mix: 70 % Vietnamese, 20 % English, 10 % fr/de/es/it. Processing: second language-ID pass, perplexity
-filter with a small Vietnamese LM, cross-source near-dedup, PII scrub, pack to 4,096 tokens. Hold out 50 M
+filter with a small Vietnamese LM, cross-source near-dedup, pack to 4,096 tokens. Hold out 50 M
 Vietnamese tokens and 20 M tokens per replay language before training. Check CulturaX/CulturaY terms.
+Implementation (29/12/2026): no download or packing step. Every source, including the own news corpus
+(`nguyenvanba/vi-news-9m`, the deduplicated and shuffled crawl), is streamed from Hugging Face during training,
+filtered, NFC-normalised, tokenised and packed on the fly (`data/stream.py`), so the data needs no disk. The
+held-out set is smaller than planned above: 2,000 news articles and 500 documents per replay language
+(`data/prepare_heldout.py`), removed from the stream by hash; evaluation reads at most 200 per language.
 
 ## 2. Tokenizer extension
 
@@ -37,12 +42,25 @@ the mean of each piece's Mistral sub-piece rows.
 | 2 | LoRA r=64 on q,k,v,o,gate,up,down + new rows | 1-5 B (single A100) / 5-20 B (8 GPUs) | 2e-5 peak, cosine to 1e-5, 2 % warmup | continual pretraining |
 | 3 (optional) | LoRA | 50-100 k examples | 1e-5 | instruction tuning, only if a chat model is wanted |
 
-Fixed: bf16, seq 4,096 packed, global batch 2-4 M tokens, AdamW (0.9, 0.95), wd 0.1, clip 1.0,
+Fixed: bf16, seq 4,096 packed, global batch 2-4 M tokens, AdamW (0.9, 0.95), wd 0 (decay is not stopped by the gradient mask), clip 1.0,
 FlashAttention, gradient checkpointing. Original 32,000 embedding and head rows frozen throughout.
 
-Memory (A100 80 GB, 4 k tokens/micro-batch, checkpointing): bf16 base 14.5 GB + LoRA state 2.5 GB +
-activations 3.5 GB + overhead 1.5 GB ~= 22 GB; `trainable_token_indices` keeps optimizer state only for the
-new rows. Micro-batch of 8 x 4,096 fits.
+Memory (one GPU, 4,096 tokens per micro-batch, gradient checkpointing; calculated 29/12/2026, not yet measured):
+
+| Part | Stage 1 | Stage 2 |
+|---|---|---|
+| Frozen body, bf16 (~6.98 B params) | 14.0 GB | 14.0 GB |
+| Embedding + lm_head in fp32, whole tensors trained (2 x 40 k x 4,096 = 328 M params x 16 B: weights, grads, 2 AdamW states) | 5.2 GB | 5.2 GB |
+| LoRA r=64, fp32 (~168 M params x 16 B) | - | 2.7 GB |
+| Activations (checkpointed layer inputs ~1.1 GB + fp32 logits 4,096 x 40 k and their grad ~2 GB + one recomputed layer) | 3-4 GB | 3-4 GB |
+| CUDA context, fragmentation | 1.5-2 GB | 1.5-2 GB |
+| **Total** | **~23-25 GB** | **~26-29 GB** |
+
+So a 40 GB GPU is enough for micro-batch 1 (the configs); micro-batch 2 adds ~3-4 GB of activations and should
+still fit, 4 probably not. The 5.2 GB embedding/head line is the price of training the whole tensors with a
+gradient mask; PEFT's `trainable_token_indices` would keep optimizer state only for the new rows.
+(Earlier estimate of ~22 GB on an 80 GB GPU left out that fp32 embedding/head state.) `eval/eval_bpb.py` and
+`infer/generate.py` need ~15-17 GB; `eval/interpolate.py` ~15 GB (adapter mode).
 
 Compute at ~40 % MFU: 1 B tokens ~95 GPU-h (4 days on 1 A100); 5 B ~470 GPU-h; 20 B ~1,900 GPU-h.
 

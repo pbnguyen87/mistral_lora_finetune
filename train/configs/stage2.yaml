@@ -30,4 +30,4 @@ training:
   eval_steps: 500
   save_steps: 1000
   log_steps: 10
-  seed: 42
+  seed: 43                                        # not 42 (stage 1): the stream would replay stage 1's blocks first

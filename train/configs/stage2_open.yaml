@@ -1,5 +1,5 @@
 # Stage 2, open-ended variant of stage2.yaml: LoRA on the body + the new rows (PLAN.md §3). Start from the stage-1 export.
-# Open-ended stage 2 (24/12/2026): all news (data/mix_open.yaml), constant LR, runs until you stop it.
+# Open-ended stage 2 (24/12/2026): data/mix.yaml streamed (all news, one pass ≈ 210 k steps), constant LR, runs until you stop it.
 #   start / resume after a shutdown (same command):  python train/train.py --config train/configs/stage2_open.yaml
 #   watch:     runs/stage2_open/bpb_log.jsonl   (vi = news held-out; en..it = forgetting guard; lr)
 #   stop:      touch runs/stage2_open/STOP      -> LR cooldown (10 % of steps done, min 500), then final/
@@ -16,7 +16,7 @@ lora:
   target_modules: [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj]
 
 data:
-  mix: data/mix_open.yaml
+  mix: data/mix.yaml                               # mix_open.yaml merged into mix.yaml (29/12/2026)
   eval_langs: [vi, en, fr, de, es, it]
   eval_docs_per_lang: 200                          # ~160 k tokens per language (Paloma floor: 100 k per domain)
 
@@ -28,14 +28,14 @@ training:
   cooldown_fraction: 0.1                           # cooldown length = 10 % of the steps done when STOP appears
   cooldown_min_steps: 500
   weight_decay: 0.0                                # decay would shrink the frozen Mistral rows (gradient is masked, decay is not)
-  max_steps: 10000000                              # effectively unbounded: you stop it (one pass over all news ≈ 13.8 B tokens ≈ 53 k steps)
+  max_steps: 10000000                              # effectively unbounded: you stop it (one pass over all news ≈ 13.8 B tokens ≈ 210 k steps of 65,536 tokens)
   micro_batch: 1
   grad_accum: 16
   grad_clip: 1.0
   bf16: true
   gradient_checkpointing: true
   attn_implementation: flash_attention_2           # needs `pip install flash-attn` on the GPU box; null = HF default (sdpa), e.g. on CPU
-  eval_steps: 100                                  # ~2.5 h of training on one A100; eval of 200 docs x 6 langs takes a few minutes
+  eval_steps: 100                                  # ~37 min of training at ~22 s/step (PLAN's 95 GPU-h per 1 B tokens); eval of 200 docs x 6 langs takes a few minutes
   save_steps: 1000                                 # light snapshots step_*/ (new rows + adapter, ~1 GB each)
   keep_snapshots: 5
   best_metric_lang: vi                             # best/ = lowest held-out BPB of this language
@@ -43,4 +43,4 @@ training:
   resume_save_steps: 100                           # full checkpoints in hf_trainer/ (~5 GB each, optimizer included)
   resume_keep: 2
   log_steps: 10
-  seed: 42
+  seed: 43                                        # not 42 (stage 1): the stream would replay stage 1's blocks first

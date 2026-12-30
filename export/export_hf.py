@@ -7,6 +7,10 @@
     python export/export_hf.py --model checkpoints/mistral-7b-vi-stage1 --new-rows runs/stage2/final/new_rows.safetensors \\
         --adapter runs/stage2/final --out checkpoints/mistral-7b-vi-final
 
+--adapter is optional and not used by the README run order (the adapter is kept unmerged): merging writes
+W + B·A into the model's weights in their dtype (bf16 by default), which rounds away updates smaller than half
+a bf16 step. Compare eval/eval_bpb.py on the merged output and on --adapter to see what it costs.
+
 The output has a safetensors index with `model.embed_tokens.weight`, so
 Confucius4-TTS/vistral_finetune/build_hybrid_embedding.py --vistral-repo <out> can consume it directly.
 """

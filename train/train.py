@@ -3,7 +3,9 @@
   --stage 1  new embedding + lm_head rows only; everything else frozen (gradient hook masks old rows).
   --stage 2  LoRA on the attention/MLP projections + the same new rows.
 
-Data: packed blocks from data/filter_and_pack.py, mixed by the `weight` of each source in mix.yaml.
+Data: streamed from Hugging Face (or local files) by data/stream.py, tokenised and packed on the fly,
+mixed by the `weight` of each source in mix.yaml; nothing is stored on disk. The held-out documents fixed by
+data/prepare_heldout.py are removed from the stream.
 Eval: bits-per-byte per language on data/heldout/<lang>.jsonl every `eval_steps` (forgetting guard).
 Saves: `new_rows.safetensors` (embed + head rows >= first_new_id) and, for stage 2, the LoRA adapter.
 Both are small; the full model is reassembled by export/export_hf.py.
@@ -19,8 +21,9 @@ creating a file in <output_dir>:
     touch <output_dir>/STOP_NOW      # stop at the next step without cooldown, save final/
 Default cooldown: `cooldown_fraction` of the steps done so far (at least `cooldown_min_steps`), as in
 warmup-stable-decay schedules. With `resume: true` the run restarts from the newest full checkpoint
-(optimizer, scheduler, cooldown state, data position) after a crash or a machine shutdown: just rerun the
-same command.
+(optimizer, scheduler, cooldown state, stream position in data_state.pt) after a crash or a machine shutdown:
+just rerun the same command. On resume the shuffle buffers are refilled, so ~shuffle_buffer documents per
+source are skipped, none repeated.
 """
 
 from __future__ import annotations
@@ -33,37 +36,24 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from data.stream import build_train_stream  # noqa: E402
 from mlf_common import ROOT, bits_per_byte, iter_jsonl, load_yaml  # noqa: E402
 
 
 # --------------------------------------------------------------------------- data
-def build_train_dataset(cfg: dict, seed: int):
-    from datasets import interleave_datasets, load_from_disk
-
-    mix = load_yaml(ROOT / cfg["data"]["mix"])
-    packed = (ROOT / mix.get("packed_dir", "data/packed")).resolve()
-    parts, weights, names = [], [], []
-    for src in mix["sources"]:
-        d = packed / src["lang"] / src["name"]
-        if not (d / "dataset_info.json").exists():
-            print(f"[data] missing packed source {src['name']} ({d}), skipped")
-            continue
-        ds = load_from_disk(str(d))
-        parts.append(ds); weights.append(float(src["weight"])); names.append(f"{src['name']}:{len(ds)}")
-    if not parts:
-        sys.exit("[data] no packed sources found; run data/filter_and_pack.py")
-    tot = sum(weights); probs = [w / tot for w in weights]
-    print("[data] sources:", ", ".join(names))
-    print("[data] probabilities:", [round(p, 3) for p in probs])
-    ds = interleave_datasets(parts, probabilities=probs, seed=seed, stopping_strategy="all_exhausted") if len(parts) > 1 else parts[0]
-    return ds.with_format("torch")
-
-
-def collate(features):
+def make_collate(bos_id: int | None):
+    """labels = input_ids, except that a document's <s> is never a target (as in mistral-finetune, whose
+    targets are shifted inside each document, so the EOS -> next BOS step is not trained)."""
     import torch
 
-    ids = torch.stack([f["input_ids"] for f in features]).long()
-    return {"input_ids": ids, "labels": ids.clone()}
+    def collate(features):
+        ids = torch.stack([f["input_ids"] for f in features]).long()
+        labels = ids.clone()
+        if bos_id is not None:
+            labels[ids == bos_id] = -100
+        return {"input_ids": ids, "labels": labels}
+
+    return collate
 
 
 # --------------------------------------------------------------------------- model
@@ -129,7 +119,9 @@ class BPBEvaluator:
             for lang, texts in self.sets.items():
                 nats, nbytes = 0.0, 0
                 for t in texts:
-                    ids = self.tok(t, add_special_tokens=False, truncation=True, max_length=self.seq_len)["input_ids"]
+                    ids = self.tok(t, add_special_tokens=False, truncation=True, max_length=self.seq_len - 1)["input_ids"]
+                    if self.tok.bos_token_id is not None:  # <s> + text, as in training; BOS itself is not scored
+                        ids = [self.tok.bos_token_id] + ids
                     if len(ids) < 2:
                         continue
                     x = torch.tensor([ids], device=device)
@@ -251,8 +243,15 @@ def main() -> None:
     best = json.loads(best_path.read_text()) if best_path.exists() else None
     best_lang = t.get("best_metric_lang", "vi")
 
-    train_ds = build_train_dataset(cfg, int(t.get("seed", 42)))
     mix = load_yaml(ROOT / cfg["data"]["mix"])
+    train_ds = build_train_stream(mix, tok, int(t.get("seed", 42)))
+    data_state = resume_ck / "data_state.pt" if resume_ck is not None else None
+    if data_state is not None and data_state.exists():
+        train_ds.load_state_dict(torch.load(data_state, weights_only=False))
+        print(f"[resume] stream position from {data_state}", flush=True)
+    elif resume_ck is not None:
+        data_state = None
+        print("[resume] no data_state.pt: the Trainer re-reads the stream up to the checkpoint (slow)", flush=True)
     evaluator = BPBEvaluator((ROOT / mix.get("heldout_dir", "data/heldout")).resolve(), tok, cfg["data"].get("eval_langs", ["vi", "en"]),
                              int(cfg["data"].get("eval_docs_per_lang", 50)), int(mix.get("seq_len", 4096)))
     log_path = out_dir / "bpb_log.jsonl"
@@ -303,18 +302,23 @@ def main() -> None:
         def on_save(self, args, state, control, model=None, **kw):
             # full checkpoint for resume: the Trainer wrote adapter/optimizer/scheduler/rng; add our new rows
             if resume:
-                save_new_rows(base, first_new, hf_dir / f"checkpoint-{state.global_step}")
+                ck = hf_dir / f"checkpoint-{state.global_step}"
+                save_new_rows(base, first_new, ck)
+                torch.save(train_ds.state_dict(), ck / "data_state.pt")  # position of the stream (main process)
 
     args = TrainingArguments(
         output_dir=str(hf_dir), per_device_train_batch_size=int(t.get("micro_batch", 1)),
         gradient_accumulation_steps=int(t.get("grad_accum", 16)), learning_rate=float(t["lr"]),
         lr_scheduler_type="constant" if open_run else t.get("scheduler", "cosine"),  # open: replaced below
         warmup_ratio=0.0 if open_run else float(t.get("warmup_ratio", 0.02)),
-        max_steps=int(t["max_steps"]), weight_decay=float(t.get("weight_decay", 0.1)), adam_beta1=0.9, adam_beta2=0.95,
+        # weight_decay default 0: AdamW's decoupled decay hits the whole embedding/head tensors, including the
+        # 32,000 Mistral rows whose gradient is masked to 0, so any decay would shrink them
+        max_steps=int(t["max_steps"]), weight_decay=float(t.get("weight_decay") or 0.0), adam_beta1=0.9, adam_beta2=0.95,
         max_grad_norm=float(t.get("grad_clip", 1.0)), bf16=(dtype == torch.bfloat16), logging_steps=int(t.get("log_steps", 10)),
         save_strategy="steps" if resume else "no", save_steps=int(t.get("resume_save_steps", t.get("save_steps", 500))),
         save_total_limit=int(t.get("resume_keep", 2)) if resume else None,
-        report_to=t.get("report_to", "none"), dataloader_num_workers=int(t.get("num_workers", 2)),
+        # workers = 0: the stream is read in the main process, so train_ds.state_dict() is the real position
+        report_to=t.get("report_to", "none"), dataloader_num_workers=0, ignore_data_skip=data_state is not None,
         seed=int(t.get("seed", 42)), remove_unused_columns=False, gradient_checkpointing=False,
     )
 
@@ -326,7 +330,7 @@ def main() -> None:
                 self.lr_scheduler = LambdaLR(optimizer if optimizer is not None else self.optimizer, sched)
             return self.lr_scheduler
 
-    trainer = (OpenTrainer if open_run else Trainer)(model=model, args=args, train_dataset=train_ds, data_collator=collate,
+    trainer = (OpenTrainer if open_run else Trainer)(model=model, args=args, train_dataset=train_ds, data_collator=make_collate(tok.bos_token_id),
                                                      callbacks=[EvalAndSave()])
     trainer.train(resume_from_checkpoint=str(resume_ck) if resume_ck is not None else None)
     final = out_dir / "final"

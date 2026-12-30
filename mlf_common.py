@@ -71,6 +71,20 @@ def write_jsonl(path: str | os.PathLike, rows: Iterable[dict]) -> int:
     return n
 
 
+# Preferred text columns, best first. The order matters when a file has several: text_dedup's
+# output/news/clean/*.parquet keep the crawler's raw `content` next to the cleaned `text` (NFC, invisible
+# characters removed, title + sapo + body), and only `text` is clean.
+TEXT_COLUMNS = ("text", "segment_text", "comment", "sentence", "content", "review", "normalized")
+
+
+def pick_text_column(columns, text_col: str | None = None) -> str | None:
+    """`text_col` if given, else the first of TEXT_COLUMNS present (case-insensitive), in TEXT_COLUMNS order."""
+    if text_col:
+        return text_col
+    by_lower = {str(c).lower(): c for c in columns}
+    return next((by_lower[c] for c in TEXT_COLUMNS if c in by_lower), None)
+
+
 def read_text_column(path: str | os.PathLike, text_col: str | None = None) -> Iterator[str]:
     """Yield text from .txt / .jsonl(.gz) / .csv / .tsv / .parquet with an auto-detected text column."""
     p = Path(path)
@@ -82,14 +96,21 @@ def read_text_column(path: str | os.PathLike, text_col: str | None = None) -> It
                     yield line.strip()
     elif suf in (".jsonl", ".gz"):
         for r in iter_jsonl(p):
-            col = text_col or next((c for c in ("text", "segment_text", "comment", "sentence", "content") if c in r), None)
+            col = pick_text_column(r.keys(), text_col)
             if col and r.get(col):
                 yield str(r[col])
     elif suf in (".csv", ".tsv", ".parquet"):
         import pandas as pd
 
-        df = pd.read_parquet(p) if suf == ".parquet" else pd.read_csv(p, sep="\t" if suf == ".tsv" else ",", dtype=str, keep_default_na=False)
-        col = text_col or next((c for c in df.columns if c.lower() in ("text", "segment_text", "comment", "sentence", "content", "review", "normalized")), df.columns[0])
+        if suf == ".parquet":  # read only the chosen column: the news parquets carry ~15 other fields
+            import pyarrow.parquet as pq
+
+            names = pq.read_schema(p).names
+            col = pick_text_column(names, text_col) or names[0]
+            df = pd.read_parquet(p, columns=[col])
+        else:
+            df = pd.read_csv(p, sep="\t" if suf == ".tsv" else ",", dtype=str, keep_default_na=False)
+            col = pick_text_column(df.columns, text_col) or df.columns[0]
         for v in df[col].astype(str):
             if v.strip():
                 yield v

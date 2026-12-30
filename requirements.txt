@@ -3,7 +3,7 @@
 torch>=2.2
 transformers>=4.45,<5
 peft>=0.15
-datasets>=2.20
+datasets>=3.0       # streaming with state_dict()/load_state_dict() (resume); tested with 5.0.1
 accelerate>=0.30
 sentencepiece>=0.2.0
 protobuf>=4.21
@@ -11,5 +11,4 @@ safetensors>=0.4
 pyyaml
 pandas
 pyarrow
-datasketch        # MinHash near-dedup in data/filter_and_pack.py (optional, --dedup)
-# optional: fasttext (language id in data/filter_and_pack.py), flash-attn (GPU only)
+# optional: flash-attn (GPU only)
